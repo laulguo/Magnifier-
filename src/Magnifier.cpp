@@ -3,6 +3,33 @@
 #include <windows.h>
 #include <magnification.h>
 
+static int SourceWidth(const MagnifierData& data) {
+    int w = (int)(data.windowWidth / data.magnification + 0.5f);
+    return w < 1 ? 1 : w;
+}
+
+static int SourceHeight(const MagnifierData& data) {
+    int h = (int)(data.windowHeight / data.magnification + 0.5f);
+    return h < 1 ? 1 : h;
+}
+
+// Keeps the source rectangle inside the virtual desktop so the overlay never
+// shows a black band when the cursor is close to a screen edge.
+static void ClampSourceRect(RECT& rect) {
+    int vLeft = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    int vTop = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int vRight = vLeft + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    int vBottom = vTop + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+
+    int w = rect.right - rect.left;
+    int h = rect.bottom - rect.top;
+
+    if (rect.left < vLeft) { rect.left = vLeft; rect.right = rect.left + w; }
+    if (rect.top < vTop) { rect.top = vTop; rect.bottom = rect.top + h; }
+    if (rect.right > vRight) { rect.right = vRight; rect.left = rect.right - w; }
+    if (rect.bottom > vBottom) { rect.bottom = vBottom; rect.top = rect.bottom - h; }
+}
+
 bool InitializeMagnifier(MagnifierData& data, HWND hwndHost) {
     data.hwndHost = hwndHost;
     data.hwndMag = CreateWindow(
@@ -15,109 +42,131 @@ bool InitializeMagnifier(MagnifierData& data, HWND hwndHost) {
     if (!data.hwndMag) return false;
 
     if (data.circularMode) {
-        data.hCircleRegion = CreateEllipticRgn(0, 0, data.windowWidth, data.windowHeight);
-        SetWindowRgn(hwndHost, data.hCircleRegion, TRUE);
+        // SetWindowRgn takes ownership of the region; do not delete it later.
+        HRGN hRegion = CreateEllipticRgn(0, 0, data.windowWidth, data.windowHeight);
+        if (hRegion) SetWindowRgn(hwndHost, hRegion, TRUE);
     }
+
+    // The transform is constant: the source rectangle (window / magnification)
+    // is stretched to fill the window, giving the true magnification factor.
+    MAGTRANSFORM matrix = { {
+        { data.magnification, 0, 0 },
+        { 0, data.magnification, 0 },
+        { 0, 0, 1 }
+    } };
+    MagSetWindowTransform(data.hwndMag, &matrix);
 
     return true;
 }
 
-void UpdateMagnifierContent(MagnifierData& data) {
-    if (data.currentZoomLevel > 0) {
-        if (data.mouseTracking) {
-            float zoom = zoomLevels[data.currentZoomLevel - 1];
-            int scaledSize = (int)(data.zoomAreaSize / zoom);
+void CalculateSourceRect(MagnifierData& data) {
+    int sourceWidth = SourceWidth(data);
+    int sourceHeight = SourceHeight(data);
 
-            RECT sourceRect = {
-                data.lastMousePos.x - (scaledSize / 2) + (int)(data.currentAdjustment.x / zoom),
-                data.lastMousePos.y - (scaledSize / 2) + (int)(data.currentAdjustment.y / zoom),
-                data.lastMousePos.x + (scaledSize / 2) + (int)(data.currentAdjustment.x / zoom),
-                data.lastMousePos.y + (scaledSize / 2) + (int)(data.currentAdjustment.y / zoom)
-            };
-            MagSetWindowSource(data.hwndMag, sourceRect);
-        }
-        else {
-            MagSetWindowSource(data.hwndMag, data.sourceRects[data.currentZoomLevel - 1]);
-        }
+    POINT center;
+    if (data.mouseTracking) {
+        center = data.lastMousePos;
     }
+    else {
+        POINT origin = { GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN) };
+        center.x = origin.x + GetSystemMetrics(SM_CXVIRTUALSCREEN) / 2;
+        center.y = origin.y + GetSystemMetrics(SM_CYVIRTUALSCREEN) / 2;
+    }
+
+    center.x += data.currentAdjustment.x;
+    center.y += data.currentAdjustment.y;
+
+    data.sourceRect.left = center.x - sourceWidth / 2;
+    data.sourceRect.top = center.y - sourceHeight / 2;
+    data.sourceRect.right = data.sourceRect.left + sourceWidth;
+    data.sourceRect.bottom = data.sourceRect.top + sourceHeight;
+
+    // Only clamp in centred mode. In mouse-tracking mode clamping would push the
+    // rounded pixel away from the middle of the overlay, which is exactly what a
+    // crosshair overlay must not do.
+    if (!data.mouseTracking) ClampSourceRect(data.sourceRect);
 }
 
-void ApplyZoomLevel(MagnifierData& data, int newZoomLevel) {
-    if (newZoomLevel == data.currentZoomLevel) return;
+void UpdateMagnifierContent(MagnifierData& data) {
+    if (!data.zoomActive) return;
 
-    data.currentZoomLevel = newZoomLevel;
+    // Re-centre on the cursor every frame, including when the cursor is still but
+    // the arrow keys have shifted currentAdjustment, so the overlay window and the
+    // captured patch never drift apart.
+    if (data.mouseTracking) {
+        CalculateSourceRect(data);
+        UpdateMagnifierPosition(data);
+    }
 
-    if (data.currentZoomLevel > 0) {
-        float zoom = zoomLevels[data.currentZoomLevel - 1];
-        MAGTRANSFORM matrix = { {
-            {zoom, 0, 0},
-            {0, zoom, 0},
-            {0, 0, 1}
-        } };
-        MagSetWindowTransform(data.hwndMag, &matrix);
+    MagSetWindowSource(data.hwndMag, data.sourceRect);
+}
 
-        CalculateSourceRects(data);
-        UpdateMagnifierContent(data);
-        ShowWindow(data.hwndHost, SW_SHOW);
+void UpdateMagnifierPosition(MagnifierData& data) {
+    if (!data.mouseTracking || !data.zoomActive) return;
+
+    POINT target;
+    target.x = data.lastMousePos.x - data.windowWidth / 2;
+    target.y = data.lastMousePos.y - data.windowHeight / 2;
+
+    // Called once per refresh tick, so skip the SetWindowPos when nothing moved.
+    if (data.windowPosValid && target.x == data.lastWindowPos.x && target.y == data.lastWindowPos.y) {
+        return;
+    }
+
+    // SWP_NOZORDER would leave the overlay behind other windows, so keep the
+    // HWND_TOPMOST insert-after value here.
+    SetWindowPos(
+        data.hwndHost,
+        HWND_TOPMOST,
+        target.x, target.y,
+        0, 0,
+        SWP_NOSIZE | SWP_NOACTIVATE
+    );
+
+    data.lastWindowPos = target;
+    data.windowPosValid = true;
+}
+
+void SetZoomActive(MagnifierData& data, bool active) {
+    if (active == data.zoomActive) return;
+
+    data.zoomActive = active;
+
+    if (active) {
+        // A keyboard hotkey (or a wheel toggle with no prior mouse move) leaves
+        // lastMousePos stale, so refresh it from the real cursor before showing.
+        if (data.mouseTracking) GetCursorPos(&data.lastMousePos);
+
+        // Show first so SetWindowPos below can move a visible window; the content
+        // call re-centres the window on the cursor as well.
+        data.windowPosValid = false;   // force a reposition for the new session
+        ShowWindow(data.hwndHost, SW_SHOWNOACTIVATE);
+        SetWindowPos(data.hwndHost, HWND_TOPMOST, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+
+        CalculateSourceRect(data);
+        UpdateMagnifierContent(data);   // also re-centres the window in tracking mode
     }
     else {
         ShowWindow(data.hwndHost, SW_HIDE);
     }
 }
 
-void UpdateMagnifierPosition(MagnifierData& data) {
-    if (data.mouseTracking && data.currentZoomLevel > 0) {
-        SetWindowPos(
-            data.hwndHost,
-            HWND_TOPMOST,
-            data.lastMousePos.x - data.windowWidth / 2,
-            data.lastMousePos.y - data.windowHeight / 2,
-            0, 0,
-            SWP_NOSIZE | SWP_NOACTIVATE
-        );
-    }
-}
-
-void CalculateSourceRects(MagnifierData& data) {
-    int screenWidth = GetSystemMetrics(SM_CXSCREEN);
-    int screenHeight = GetSystemMetrics(SM_CYSCREEN);
-    POINT center = data.mouseTracking ? data.lastMousePos : POINT{ screenWidth / 2, screenHeight / 2 };
-
-    for (int i = 0; i < 5; i++) {
-        float zoom = zoomLevels[i];
-        int scaledSize = (int)(data.zoomAreaSize / zoom);
-
-        data.sourceRects[i] = {
-            center.x - (scaledSize / 2) + (int)(data.currentAdjustment.x / zoom),
-            center.y - (scaledSize / 2) + (int)(data.currentAdjustment.y / zoom),
-            center.x + (scaledSize / 2) + (int)(data.currentAdjustment.x / zoom),
-            center.y + (scaledSize / 2) + (int)(data.currentAdjustment.y / zoom)
-        };
-    }
+void ToggleZoom(MagnifierData& data) {
+    SetZoomActive(data, !data.zoomActive);
 }
 
 void CalculateInitialAdjustment(MagnifierData& data) {
-    if (data.windowWidth == 300 && data.windowHeight == 300) {
-        data.currentAdjustment.x = -100;
-        data.currentAdjustment.y = -100;
-    }
-    else if (data.windowWidth == 600 && data.windowHeight == 600) {
-        data.currentAdjustment.x = -250;
-        data.currentAdjustment.y = -250;
-    }
-    else {
-        float scale = (float)data.windowWidth / 300.0f;
-        data.currentAdjustment.x = (int)(-100 * scale);
-        data.currentAdjustment.y = data.currentAdjustment.x;
-    }
-
-    data.currentAdjustment.x += (data.horizontalOffset * data.moveStep);
-    data.currentAdjustment.y += (data.verticalOffset * data.moveStep);
+    // Manual offsets from the INI, expressed in move steps.
+    data.currentAdjustment.x = data.horizontalOffset * data.moveStep;
+    data.currentAdjustment.y = data.verticalOffset * data.moveStep;
 }
 
 void CleanupMagnifier(MagnifierData& data) {
-    if (data.hCircleRegion) {
-        DeleteObject(data.hCircleRegion);
-        data.hCircleRegion = nullptr;
-    }
+    // Stop the refresh tick from touching a half-torn-down window.
+    data.zoomActive = false;
+
+    // The host window region belongs to the system after SetWindowRgn.
+    data.hwndMag = nullptr;
+    data.hwndHost = nullptr;
 }

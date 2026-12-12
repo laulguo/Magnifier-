@@ -43,26 +43,29 @@ LRESULT CALLBACK MagnifierWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lP
 
 int APIENTRY _tWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     LPTSTR lpCmdLine, int nCmdShow) {
+    (void)hPrevInstance;
+    (void)lpCmdLine;
+    (void)nCmdShow;
+
     g_hMutex = CreateMutex(NULL, TRUE, L"MagnifierPlusInstance");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         ShowAlreadyRunningMessage();
         return 0;
     }
 
-    LoadConfig(g_magnifierData.windowWidth, g_magnifierData.windowHeight, g_magnifierData.zoomAreaSize,
-        g_magnifierData.refreshRate, g_magnifierData.moveStep, g_magnifierData.horizontalOffset,
-        g_magnifierData.verticalOffset, g_magnifierData.circularMode, g_magnifierData.mouseTracking);
+    LoadConfig(g_magnifierData, g_inputData);
 
-    g_magnifierData.currentZoomLevel = 0; // Start at level 0 (hidden)
+    g_magnifierData.zoomActive = false; // Start hidden
     CalculateInitialAdjustment(g_magnifierData);
-    CalculateSourceRects(g_magnifierData);
+    CalculateSourceRect(g_magnifierData);
 
     // Show startup info BEFORE initializing magnification
     ShowStartupInfo(g_magnifierData.windowWidth, g_magnifierData.windowHeight,
         g_magnifierData.circularMode, g_magnifierData.mouseTracking,
-        g_magnifierData.zoomAreaSize, g_magnifierData.currentAdjustment,
+        g_magnifierData.magnification,
         g_magnifierData.horizontalOffset, g_magnifierData.verticalOffset,
-        g_magnifierData.moveStep, g_magnifierData.refreshRate);
+        g_magnifierData.moveStep, g_magnifierData.refreshRate,
+        g_inputData.toggleHotkey, g_inputData.moveModifier);
 
     if (!MagInitialize()) {
         MessageBox(NULL, L"Failed to initialize magnification API!", L"Error", MB_ICONERROR);
@@ -82,16 +85,18 @@ int APIENTRY _tWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         return -1;
     }
 
-    int screenWidth = GetSystemMetrics(SM_CXSCREEN);
-    int screenHeight = GetSystemMetrics(SM_CYSCREEN);
+    int screenLeft = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    int screenTop = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int screenWidth = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    int screenHeight = GetSystemMetrics(SM_CYVIRTUALSCREEN);
 
     HWND hwndMagnifier = CreateWindowEx(
-        WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+        WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
         L"MagnifierWindowClass",
-        L"Magnifier+ (Right-click + Scroll: Zoom | Arrows: Move)",
+        L"Magnifier+ (Scroll up to toggle zoom | Arrows: Move)",
         WS_POPUP,
-        g_magnifierData.mouseTracking ? 0 : (screenWidth - g_magnifierData.windowWidth) / 2,
-        g_magnifierData.mouseTracking ? 0 : (screenHeight - g_magnifierData.windowHeight) / 2,
+        g_magnifierData.mouseTracking ? screenLeft : screenLeft + (screenWidth - g_magnifierData.windowWidth) / 2,
+        g_magnifierData.mouseTracking ? screenTop : screenTop + (screenHeight - g_magnifierData.windowHeight) / 2,
         g_magnifierData.windowWidth, g_magnifierData.windowHeight,
         NULL, NULL, hInstance, NULL
     );

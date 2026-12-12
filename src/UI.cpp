@@ -1,6 +1,9 @@
 #include "UI.h"
 #include <windows.h>
 #include <shlwapi.h>
+#include <stdio.h>
+#include <wchar.h>
+#include <cwchar>
 
 #pragma comment(lib, "shlwapi.lib")
 
@@ -32,38 +35,53 @@ void ShowAlreadyRunningMessage() {
 }
 
 void ShowStartupInfo(int windowWidth, int windowHeight, bool circularMode,
-    bool mouseTracking, int zoomAreaSize, POINT currentAdjustment,
-    int horizontalOffset, int verticalOffset, int moveStep, int refreshRate) {
+    bool mouseTracking, float magnification,
+    int horizontalOffset, int verticalOffset, int moveStep, int refreshRate,
+    const HotkeyBinding& toggleHotkey, const HotkeyBinding& moveModifier) {
 
     WCHAR path[MAX_PATH];
     GetModuleFileName(NULL, path, MAX_PATH);
     PathRemoveFileSpec(path);
     PathAppend(path, L"MagnifierPlus.ini");
 
-    WCHAR message[1024];
-    wsprintf(message,
+    WCHAR triggerText[96];
+    FormatHotkeyBinding(toggleHotkey, triggerText, 96);
+
+    WCHAR moveText[96];
+    if (moveModifier.modifierKind == HotkeyNone) {
+        wcscpy_s(moveText, L"(none)");
+    }
+    else {
+        FormatHotkeyBinding(moveModifier, moveText, 96);
+    }
+
+    WCHAR zoomText[32];
+    _snwprintf_s(zoomText, 32, _TRUNCATE, L"%.2fx", magnification);
+
+    WCHAR message[1400];
+    _snwprintf_s(message, 1400, _TRUNCATE,
         L"Magnifier+ Initialized\n\n"
         L"Configuration File:\n%s\n\n"
         L"Current Settings:\n"
         L"- Window Size: %dx%d pixels\n"
         L"- Window Shape: %s\n"
         L"- Tracking Mode: %s\n"
-        L"- Zoom Area Size: %d pixels\n"
-        L"- Initial Adjustment: (%d, %d)\n"
+        L"- Magnification: %s\n"
         L"- Manual Offsets: %dH, %dV steps\n"
         L"- Move Step Size: %d pixels\n"
         L"- Refresh Rate: %d FPS\n\n"
         L"Controls:\n"
-        L"1. Right-click + Scroll: Zoom (1.25x-2x-3x-4x-5x)\n"
-        L"2. Right-click + Arrows: Move view\n"
+        L"1. %s: Toggle zoom on/off\n"
+        L"2. %s + Arrows: Move view\n"
         L"3. Right-click tray icon: Exit",
         path, windowWidth, windowHeight,
         circularMode ? L"Circle" : L"Square",
         mouseTracking ? L"Mouse" : L"Screen Center",
-        zoomAreaSize,
-        currentAdjustment.x, currentAdjustment.y,
+        zoomText,
         horizontalOffset, verticalOffset,
-        moveStep, refreshRate);
+        moveStep, refreshRate,
+        triggerText,
+        moveText);
 
     MessageBox(NULL, message, L"Magnifier+ Ready", MB_OK | MB_ICONINFORMATION);
 }

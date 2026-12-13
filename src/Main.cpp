@@ -14,10 +14,25 @@ InputData g_inputData;
 UIData g_uiData;
 HANDLE g_hMutex = NULL;
 
-LRESULT CALLBACK MagnifierWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
+LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
     switch (uMsg) {
+    case WM_APP_TOGGLE_ZOOM: {
+        bool active = ToggleZoom(g_magnifierData);
+        NotifyInputZoomState(g_inputData, active);
+        break;
+    }
+
+    case WM_APP_MOVE_VIEW:
+        MoveMagnifierView(g_magnifierData, (UINT)wParam);
+        break;
+
     case WM_TIMER:
-        UpdateMagnifierContent(g_magnifierData);
+        if (wParam == kRefreshTimerId) {
+            if (g_magnifierData.mouseTracking) {
+                ConsumeLatestMousePos(g_inputData, g_magnifierData.lastMousePos);
+            }
+            UpdateMagnifierContent(g_magnifierData);
+        }
         break;
 
     case WM_DESTROY:
@@ -55,11 +70,11 @@ int APIENTRY _tWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
 
     LoadConfig(g_magnifierData, g_inputData);
 
-    g_magnifierData.zoomActive = false; // Start hidden
+    g_magnifierData.zoomActive = false; // Start idle (no Mag/DWM session)
     CalculateInitialAdjustment(g_magnifierData);
     CalculateSourceRect(g_magnifierData);
 
-    // Show startup info BEFORE initializing magnification
+    // Show startup info BEFORE initializing hooks or windows
     ShowStartupInfo(g_magnifierData.windowWidth, g_magnifierData.windowHeight,
         g_magnifierData.circularMode, g_magnifierData.mouseTracking,
         g_magnifierData.magnification,
@@ -67,59 +82,52 @@ int APIENTRY _tWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         g_magnifierData.moveStep, g_magnifierData.refreshRate,
         g_inputData.toggleHotkey, g_inputData.moveModifier);
 
-    if (!MagInitialize()) {
-        MessageBox(NULL, L"Failed to initialize magnification API!", L"Error", MB_ICONERROR);
-        return -1;
-    }
+    WNDCLASS wcControl = { 0 };
+    wcControl.lpfnWndProc = ControlWndProc;
+    wcControl.hInstance = hInstance;
+    wcControl.lpszClassName = L"MagnifierControlWindowClass";
+    wcControl.hIcon = LoadCustomIcon();
+    wcControl.hCursor = LoadCursor(NULL, IDC_ARROW);
 
-    WNDCLASS wc = { 0 };
-    wc.lpfnWndProc = MagnifierWndProc;
-    wc.hInstance = hInstance;
-    wc.lpszClassName = L"MagnifierWindowClass";
-    wc.hIcon = LoadCustomIcon();
-    wc.hCursor = LoadCursor(NULL, IDC_ARROW);
-
-    if (!RegisterClass(&wc)) {
+    if (!RegisterClass(&wcControl) || !RegisterMagnifierOverlayClass(hInstance)) {
         MessageBox(NULL, L"Window registration failed!", L"Error", MB_ICONERROR);
-        MagUninitialize();
+        if (g_hMutex) {
+            CloseHandle(g_hMutex);
+            g_hMutex = NULL;
+        }
         return -1;
     }
 
-    int screenLeft = GetSystemMetrics(SM_XVIRTUALSCREEN);
-    int screenTop = GetSystemMetrics(SM_YVIRTUALSCREEN);
-    int screenWidth = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-    int screenHeight = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-
-    HWND hwndMagnifier = CreateWindowEx(
-        WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
-        L"MagnifierWindowClass",
-        L"Magnifier+ (Scroll up to toggle zoom | Arrows: Move)",
+    // Hidden control window for the tray icon, async hotkey messages, and the
+    // on-demand refresh timer. Never shown and never layered/topmost, so DWM
+    // ignores it completely when zoom is off.
+    HWND hwndControl = CreateWindowEx(
+        0,
+        L"MagnifierControlWindowClass",
+        L"Magnifier+",
         WS_POPUP,
-        g_magnifierData.mouseTracking ? screenLeft : screenLeft + (screenWidth - g_magnifierData.windowWidth) / 2,
-        g_magnifierData.mouseTracking ? screenTop : screenTop + (screenHeight - g_magnifierData.windowHeight) / 2,
-        g_magnifierData.windowWidth, g_magnifierData.windowHeight,
+        0, 0, 0, 0,
         NULL, NULL, hInstance, NULL
     );
 
-    if (!hwndMagnifier || !InitializeMagnifier(g_magnifierData, hwndMagnifier)) {
+    if (!hwndControl) {
         MessageBox(NULL, L"Window creation failed!", L"Error", MB_ICONERROR);
-        MagUninitialize();
+        if (g_hMutex) {
+            CloseHandle(g_hMutex);
+            g_hMutex = NULL;
+        }
         return -1;
     }
 
-    InitializeInputHooks(g_inputData, hInstance);
-    InitializeTrayIcon(g_uiData, hwndMagnifier);
-
-    SetTimer(hwndMagnifier, 1, 1000 / g_magnifierData.refreshRate, NULL);
-    ShowWindow(hwndMagnifier, SW_HIDE); // Start hidden
+    InitializeMagnifierController(g_magnifierData, hInstance, hwndControl);
+    InitializeInputHooks(g_inputData, hInstance, hwndControl, g_magnifierData.mouseTracking);
+    InitializeTrayIcon(g_uiData, hwndControl);
 
     MSG msg;
-    while (GetMessage(&msg, NULL, 0, 0)) {
+    while (GetMessage(&msg, NULL, 0, 0) > 0) {
         TranslateMessage(&msg);
         DispatchMessage(&msg);
     }
 
-    KillTimer(hwndMagnifier, 1);
-    MagUninitialize();
     return (int)msg.wParam;
 }

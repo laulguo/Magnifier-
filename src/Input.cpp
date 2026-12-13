@@ -1,5 +1,4 @@
 #include "Input.h"
-#include "Magnifier.h"
 #include "Config.h"
 #include <windows.h>
 #include <stdio.h>
@@ -8,7 +7,6 @@
 #include <cwctype>
 #include <initializer_list>
 
-extern MagnifierData g_magnifierData;
 extern InputData g_inputData;
 
 // ---------------------------------------------------------------------------
@@ -291,31 +289,81 @@ bool IsTrackedMoveKey(UINT vk) {
     return vk == VK_LEFT || vk == VK_RIGHT || vk == VK_UP || vk == VK_DOWN;
 }
 
-// Applies the arrow-key nudge. Only runs while the magnifier is visible.
-bool MoveView(UINT vk) {
-    if (!g_magnifierData.zoomActive) return false;
+bool NeedsMouseHook(const InputData& inputData) {
+    return inputData.mouseTracking || inputData.toggleHotkey.triggerKind != HotkeyKeyboard;
+}
 
-    bool changed = false;
-    switch (vk) {
-    case VK_LEFT:  g_magnifierData.currentAdjustment.x -= g_magnifierData.moveStep; changed = true; break;
-    case VK_RIGHT: g_magnifierData.currentAdjustment.x += g_magnifierData.moveStep; changed = true; break;
-    case VK_UP:    g_magnifierData.currentAdjustment.y -= g_magnifierData.moveStep; changed = true; break;
-    case VK_DOWN:  g_magnifierData.currentAdjustment.y += g_magnifierData.moveStep; changed = true; break;
-    }
+bool NeedsKeyboardHook(const InputData& inputData, bool zoomActive) {
+    return inputData.toggleHotkey.triggerKind == HotkeyKeyboard || zoomActive;
+}
 
-    if (changed) {
-        CalculateSourceRect(g_magnifierData);
-        UpdateMagnifierContent(g_magnifierData);
+void SyncKeyboardHook(InputData& inputData, bool zoomActive) {
+    bool shouldHaveHook = NeedsKeyboardHook(inputData, zoomActive);
+    if (shouldHaveHook && !inputData.hKeyboardHook) {
+        inputData.hKeyboardHook = SetWindowsHookEx(WH_KEYBOARD_LL, KeyboardHookProc, inputData.hInstance, 0);
     }
-    return changed;
+    else if (!shouldHaveHook && inputData.hKeyboardHook) {
+        UnhookWindowsHookEx(inputData.hKeyboardHook);
+        inputData.hKeyboardHook = nullptr;
+    }
+}
+
+void PostToggleZoom(const InputData& inputData) {
+    if (inputData.hwndControl) {
+        PostMessage(inputData.hwndControl, WM_APP_TOGGLE_ZOOM, 0, 0);
+    }
+}
+
+void PostMoveView(const InputData& inputData, UINT vk) {
+    if (inputData.hwndControl) {
+        PostMessage(inputData.hwndControl, WM_APP_MOVE_VIEW, (WPARAM)vk, 0);
+    }
 }
 
 bool triggerHeld = false;
 
+DWORD WINAPI InputHookThreadProc(LPVOID lpParam) {
+    InputData* inputData = (InputData*)lpParam;
+
+    // Force message queue creation before signalling readiness so
+    // PostThreadMessage from the main thread never races startup.
+    MSG msg;
+    PeekMessage(&msg, NULL, WM_USER, WM_USER, PM_NOREMOVE);
+
+    if (NeedsMouseHook(*inputData)) {
+        inputData->hMouseHook = SetWindowsHookEx(WH_MOUSE_LL, MouseHookProc, inputData->hInstance, 0);
+    }
+    SyncKeyboardHook(*inputData, inputData->zoomActive.load(std::memory_order_acquire));
+
+    if (inputData->hReadyEvent) {
+        SetEvent(inputData->hReadyEvent);
+    }
+
+    while (GetMessage(&msg, NULL, 0, 0) > 0) {
+        if (msg.hwnd == NULL && msg.message == WM_APP_SYNC_HOOKS) {
+            SyncKeyboardHook(*inputData, msg.wParam != 0);
+            continue;
+        }
+        TranslateMessage(&msg);
+        DispatchMessage(&msg);
+    }
+
+    if (inputData->hMouseHook) {
+        UnhookWindowsHookEx(inputData->hMouseHook);
+        inputData->hMouseHook = nullptr;
+    }
+    if (inputData->hKeyboardHook) {
+        UnhookWindowsHookEx(inputData->hKeyboardHook);
+        inputData->hKeyboardHook = nullptr;
+    }
+    triggerHeld = false;
+    return 0;
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
-// Hooks
+// Hooks (run on dedicated input thread; never call UI/DWM/Mag APIs here)
 // ---------------------------------------------------------------------------
 
 LRESULT CALLBACK KeyboardHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
@@ -329,7 +377,7 @@ LRESULT CALLBACK KeyboardHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
                 // Auto-repeat must not toggle: latch until the key is released.
                 if (!triggerHeld && IsModifierHeld(toggle)) {
                     triggerHeld = true;
-                    ToggleZoom(g_magnifierData);
+                    PostToggleZoom(g_inputData);
                 }
             }
             else {
@@ -337,9 +385,11 @@ LRESULT CALLBACK KeyboardHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
             }
         }
 
-        if (isDownMessage && IsTrackedMoveKey(pKey->vkCode) &&
+        if (isDownMessage &&
+            g_inputData.zoomActive.load(std::memory_order_relaxed) &&
+            IsTrackedMoveKey(pKey->vkCode) &&
             IsModifierHeld(g_inputData.moveModifier)) {
-            MoveView(pKey->vkCode);
+            PostMoveView(g_inputData, pKey->vkCode);
         }
     }
     return CallNextHookEx(g_inputData.hKeyboardHook, nCode, wParam, lParam);
@@ -347,6 +397,17 @@ LRESULT CALLBACK KeyboardHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
 
 LRESULT CALLBACK MouseHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
     if (nCode < 0) return CallNextHookEx(g_inputData.hMouseHook, nCode, wParam, lParam);
+
+    // Fast path for high-polling-rate mice when idle or not tracking.
+    if (wParam == WM_MOUSEMOVE) {
+        if (g_inputData.mouseTracking && g_inputData.zoomActive.load(std::memory_order_relaxed)) {
+            MSLLHOOKSTRUCT* pMouse = (MSLLHOOKSTRUCT*)lParam;
+            g_inputData.mouseX.store(pMouse->pt.x, std::memory_order_relaxed);
+            g_inputData.mouseY.store(pMouse->pt.y, std::memory_order_relaxed);
+            g_inputData.mousePosUpdated.store(true, std::memory_order_release);
+        }
+        return CallNextHookEx(g_inputData.hMouseHook, nCode, wParam, lParam);
+    }
 
     MSLLHOOKSTRUCT* pMouse = (MSLLHOOKSTRUCT*)lParam;
     const HotkeyBinding& toggle = g_inputData.toggleHotkey;
@@ -366,7 +427,7 @@ LRESULT CALLBACK MouseHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
         if (MouseButtonMatchesTrigger(toggle, buttonVk)) {
             if (!triggerHeld && IsModifierHeld(toggle)) {
                 triggerHeld = true;
-                ToggleZoom(g_magnifierData);
+                PostToggleZoom(g_inputData);
             }
         }
         break;
@@ -394,7 +455,7 @@ LRESULT CALLBACK MouseHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
         // underneath while the move key (RButton by default) is held. Evaluated
         // before the trigger check so it also applies when the hotkey is not the
         // wheel itself.
-        bool blockWheel = g_magnifierData.mouseTracking && g_inputData.blockScroll &&
+        bool blockWheel = g_inputData.mouseTracking && g_inputData.blockScroll &&
             (ModifierIsDown(toggle) || ModifierIsDown(g_inputData.moveModifier));
 
         if (WheelIsTrigger(toggle) && IsModifierHeld(toggle)) {
@@ -412,7 +473,7 @@ LRESULT CALLBACK MouseHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
 
                 if ((toggle.triggerKind == HotkeyWheelUp && scrollUp) ||
                     (toggle.triggerKind == HotkeyWheelDown && !scrollUp)) {
-                    ToggleZoom(g_magnifierData);
+                    PostToggleZoom(g_inputData);
                 }
             }
         }
@@ -420,26 +481,61 @@ LRESULT CALLBACK MouseHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
         if (blockWheel) return 1;
         break;
     }
-
-    case WM_MOUSEMOVE:
-        if (g_magnifierData.mouseTracking && g_magnifierData.zoomActive) {
-            g_magnifierData.lastMousePos = pMouse->pt;
-            UpdateMagnifierContent(g_magnifierData);   // re-centres the window too
-        }
-        break;
     }
 
     return CallNextHookEx(g_inputData.hMouseHook, nCode, wParam, lParam);
 }
 
-void InitializeInputHooks(InputData& inputData, HINSTANCE hInstance) {
-    inputData.hMouseHook = SetWindowsHookEx(WH_MOUSE_LL, MouseHookProc, hInstance, 0);
-    inputData.hKeyboardHook = SetWindowsHookEx(WH_KEYBOARD_LL, KeyboardHookProc, hInstance, 0);
+void InitializeInputHooks(InputData& inputData, HINSTANCE hInstance, HWND hwndControl, bool mouseTracking) {
+    inputData.hInstance = hInstance;
+    inputData.hwndControl = hwndControl;
+    inputData.mouseTracking = mouseTracking;
+    inputData.zoomActive.store(false, std::memory_order_release);
+    inputData.mousePosUpdated.store(false, std::memory_order_release);
+    inputData.hReadyEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
+
+    inputData.hHookThread = CreateThread(NULL, 0, InputHookThreadProc, &inputData, 0, &inputData.hookThreadId);
+    if (inputData.hHookThread && inputData.hReadyEvent) {
+        HANDLE waits[2] = { inputData.hReadyEvent, inputData.hHookThread };
+        WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+    }
+    if (inputData.hReadyEvent) {
+        CloseHandle(inputData.hReadyEvent);
+        inputData.hReadyEvent = nullptr;
+    }
+}
+
+void NotifyInputZoomState(InputData& inputData, bool active) {
+    inputData.zoomActive.store(active, std::memory_order_release);
+    if (!active) {
+        inputData.mousePosUpdated.store(false, std::memory_order_release);
+    }
+    if (inputData.hookThreadId != 0) {
+        PostThreadMessage(inputData.hookThreadId, WM_APP_SYNC_HOOKS, active ? 1 : 0, 0);
+    }
+}
+
+bool ConsumeLatestMousePos(InputData& inputData, POINT& outPos) {
+    if (!inputData.mousePosUpdated.exchange(false, std::memory_order_acq_rel)) {
+        return false;
+    }
+    outPos.x = inputData.mouseX.load(std::memory_order_relaxed);
+    outPos.y = inputData.mouseY.load(std::memory_order_relaxed);
+    return true;
 }
 
 void CleanupInputHooks(InputData& inputData) {
-    if (inputData.hMouseHook) UnhookWindowsHookEx(inputData.hMouseHook);
-    if (inputData.hKeyboardHook) UnhookWindowsHookEx(inputData.hKeyboardHook);
-    inputData.hMouseHook = nullptr;
-    inputData.hKeyboardHook = nullptr;
+    inputData.zoomActive.store(false, std::memory_order_release);
+
+    if (inputData.hHookThread) {
+        if (inputData.hookThreadId != 0) {
+            PostThreadMessage(inputData.hookThreadId, WM_QUIT, 0, 0);
+        }
+        WaitForSingleObject(inputData.hHookThread, 2000);
+        CloseHandle(inputData.hHookThread);
+        inputData.hHookThread = nullptr;
+        inputData.hookThreadId = 0;
+    }
+
+    inputData.hwndControl = nullptr;
 }

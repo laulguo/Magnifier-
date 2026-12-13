@@ -3,11 +3,17 @@
 #include <magnification.h>
 #include "Config.h"
 
-struct MagnifierData {
-    HWND hwndMag = nullptr;
-    HWND hwndHost = nullptr;
+constexpr UINT_PTR kRefreshTimerId = 1;
+constexpr wchar_t kOverlayWindowClass[] = L"MagnifierOverlayWindowClass";
 
-    // false = hidden (zoom off), true = showing the magnified overlay
+struct MagnifierData {
+    HINSTANCE hInstance = nullptr;
+    HWND hwndControl = nullptr;    // Hidden control/tray window (owns refresh timer)
+    HWND hwndHost = nullptr;       // Created on-demand while zoomActive is true
+    HWND hwndMag = nullptr;        // Child WC_MAGNIFIER control, created on-demand
+    bool magInitialized = false;   // Tracks MagInitialize / MagUninitialize balance
+
+    // false = torn down (zero DWM/timer overhead), true = active overlay session
     bool zoomActive = false;
 
     POINT currentAdjustment = { 0, 0 };
@@ -28,10 +34,12 @@ struct MagnifierData {
     bool circularMode = false;
 };
 
-bool InitializeMagnifier(MagnifierData& data, HWND hwndHost);
+bool RegisterMagnifierOverlayClass(HINSTANCE hInstance);
+void InitializeMagnifierController(MagnifierData& data, HINSTANCE hInstance, HWND hwndControl);
+bool SetZoomActive(MagnifierData& data, bool active);
+bool ToggleZoom(MagnifierData& data);
+bool MoveMagnifierView(MagnifierData& data, UINT vk);
 void UpdateMagnifierContent(MagnifierData& data);
-void SetZoomActive(MagnifierData& data, bool active);
-void ToggleZoom(MagnifierData& data);
 void UpdateMagnifierPosition(MagnifierData& data);
 void CalculateSourceRect(MagnifierData& data);
 void CalculateInitialAdjustment(MagnifierData& data);
